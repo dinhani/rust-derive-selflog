@@ -11,8 +11,8 @@ default:
 [group("project")]
 lint:
     cargo +nightly fmt --check
-    cargo clippy --all-targets -- -D warnings
-    cargo clippy --all-targets --features tracing -- -D warnings
+    cargo +nightly clippy --all-targets -- -D warnings
+    cargo +nightly clippy --all-targets --features tracing -- -D warnings
 
 [doc("Build library")]
 [group("run")]
