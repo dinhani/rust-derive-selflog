@@ -1,7 +1,6 @@
 set windows-shell := ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command"]
 
-mingw := env("SCOOP") / "apps" / "msys2" / "current" / "mingw64"
-export PATH := mingw / "bin" + ";" + env("PATH")
+export PATH := env("MINGW64") / "bin" + ";" + env("PATH")
 
 [doc("List recipes")]
 [group("project")]
