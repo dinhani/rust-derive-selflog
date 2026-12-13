@@ -1,0 +1,5 @@
+error: kind = transform takes key and value
+  --> tests/ui/window-on-transform.rs:10:28
+   |
+10 |     #[selflog(extra(kind = transform, key = scanned_k, value = |scanned| scanned / 1000, window = 60))]
+   |                            ^^^^^^^^^

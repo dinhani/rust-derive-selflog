@@ -18,5 +18,7 @@ tracing = []
 
 [dev-dependencies]
 atomic_float = "1"
+boxcar = "0.2"
 portable-atomic = "1"
 tracing = "0.1"
+trybuild = "1"

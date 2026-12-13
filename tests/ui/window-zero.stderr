@@ -1,0 +1,5 @@
+error: window must be greater than 0
+  --> tests/ui/window-zero.rs:10:74
+   |
+10 |     #[selflog(extra(kind = rate, reference = started, unit = s, window = 0))]
+   |                                                                          ^

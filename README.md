@@ -92,14 +92,17 @@ There are two options:
 | `extra` | `reference` | a field with `elapsed() -> Duration`, for `kind = rate`           | required for `rate`               |
 | `extra` | `value`     | a closure that receives the field's value, for `kind = transform` | required for `transform`          |
 | `extra` | `unit`      | `ms`, `s`, `min` or `h`, for `kind = elapsed` and `kind = rate`   | required for `elapsed` and `rate` |
+| `extra` | `window`    | a whole number of `unit`s greater than 0, for `kind = rate`       | none                              |
 
-| `kind`      | Logs                                                                                                           | Arguments                  | Default `key`            |
-| ----------- | -------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------ |
-| `elapsed`   | `<field>.elapsed()` in whole units                                                                             | `unit`, `key`              | `<field>_elapsed_<unit>` |
-| `rate`      | the number divided by `<reference>.elapsed()` in units, rounded to one decimal; `0` before any time has passed | `reference`, `unit`, `key` | `<field>_per_<unit>`     |
-| `transform` | the closure's result                                                                                           | `value`, `key`             | none: required           |
+| `kind`      | Logs                                                                                                           | Arguments                            | Default `key`            |
+| ----------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------ |
+| `elapsed`   | `<field>.elapsed()` in whole units                                                                             | `unit`, `key`                        | `<field>_elapsed_<unit>` |
+| `rate`      | the number divided by `<reference>.elapsed()` in units, rounded to one decimal; `0` before any time has passed | `reference`, `unit`, `window`, `key` | `<field>_per_<unit>`     |
+| `transform` | the closure's result                                                                                           | `value`, `key`                       | none: required           |
 
 The `transform` closure receives the value for a numeric or atomic field and a reference for other fields. Two entries with the same key are a compile error.
+
+With `window`, `log_<level>_every` and `log_every` log the rate over the last `window` units instead: the growth of the number since the oldest reading in the window, divided by the time since that reading. The loop reads the number when it starts and at each interval, so the span is `window` rounded up to whole intervals. The rate is `0` when the number decreased. `log_<level>` and `log` still log the average since `<reference>`, so the last line of a run reports the whole run.
 
 ```rust
 #[derive(SmartDefault, SelfLog)]
@@ -108,7 +111,7 @@ struct Totals {
     #[default(Instant::now())]
     started: Instant,
     platform: String,
-    #[selflog(extra(kind = rate, reference = started, unit = s))]
+    #[selflog(extra(kind = rate, reference = started, unit = s, window = 10))]
     scanned: AtomicU64,
     #[selflog(entry(include = false))]
     retries: AtomicU64,
@@ -116,8 +119,13 @@ struct Totals {
     saved: AtomicU64,
 }
 
+thread::scope(|scope| {
+    let _progress = totals.log_info_every(scope, Duration::from_secs(5), "Scanning");
+    // scan
+});
+// Scanning elapsed_s=25 platform=Atari_2600 scanned=3015 scanned_per_s=180.2 saved=2100000 saved_mb=2.1   rate of the last 10 seconds
 totals.log_info("Finished");
-// Finished elapsed_s=30 platform=Atari_2600 scanned=3615 scanned_per_s=120.5 saved=2500000 saved_mb=2.5
+// Finished elapsed_s=30 platform=Atari_2600 scanned=3615 scanned_per_s=120.5 saved=2500000 saved_mb=2.5   average since started
 ```
 
 The reference field can be of any type with an `elapsed() -> Duration` method, such as `Instant`; how and when it is set is up to the struct's owner. The example uses `smart-default` because `Instant` has no `Default`.

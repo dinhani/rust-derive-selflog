@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use proc_macro::TokenStream;
 use quote::format_ident;
 use quote::quote;
@@ -10,6 +12,7 @@ use syn::ExprClosure;
 use syn::Fields;
 use syn::Ident;
 use syn::LitBool;
+use syn::LitInt;
 use syn::Type;
 use syn::parse_macro_input;
 
@@ -38,8 +41,8 @@ const NUMERICS: [(&str, &str); 14] = [
 enum Extra {
     /// The field's `elapsed()` in whole units.
     Elapsed { unit: TimeUnit },
-    /// The field's value divided by another field's `elapsed()` in units, rounded to one decimal.
-    Rate { reference: Ident, unit: TimeUnit },
+    /// The field's value divided by another field's `elapsed()` in units, rounded to one decimal; with a window, the periodic logs use the growth over the last window instead.
+    Rate { reference: Ident, unit: TimeUnit, window: Option<Duration> },
     /// The result of a closure that receives the field's value.
     Transform { function: ExprClosure },
 }
@@ -88,15 +91,40 @@ impl TimeUnit {
         }
     }
 
-    /// Returns the expression that reads the field's `elapsed()` in units, with the fraction.
-    fn read_fraction(&self, name: &Ident) -> proc_macro2::TokenStream {
+    /// Returns the expression that converts a `Duration` expression to units, with the fraction.
+    fn fraction(&self, duration: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         match self {
-            Self::Milliseconds => quote!(self.#name.elapsed().as_secs_f64() * 1000.0),
-            Self::Seconds => quote!(self.#name.elapsed().as_secs_f64()),
-            Self::Minutes => quote!(self.#name.elapsed().as_secs_f64() / 60.0),
-            Self::Hours => quote!(self.#name.elapsed().as_secs_f64() / 3600.0),
+            Self::Milliseconds => quote!((#duration).as_secs_f64() * 1000.0),
+            Self::Seconds => quote!((#duration).as_secs_f64()),
+            Self::Minutes => quote!((#duration).as_secs_f64() / 60.0),
+            Self::Hours => quote!((#duration).as_secs_f64() / 3600.0),
         }
     }
+
+    /// Parses the window written in `window = <amount>` as a duration of that many units.
+    fn parse_window(&self, amount: &LitInt) -> syn::Result<Duration> {
+        let count: u64 = amount.base10_parse()?;
+        if count == 0 {
+            return Err(Error::new_spanned(amount, "window must be greater than 0"));
+        }
+        let window = match self {
+            Self::Milliseconds => Some(Duration::from_millis(count)),
+            Self::Seconds => Some(Duration::from_secs(count)),
+            Self::Minutes => count.checked_mul(60).map(Duration::from_secs),
+            Self::Hours => count.checked_mul(3600).map(Duration::from_secs),
+        };
+        window.ok_or_else(|| Error::new_spanned(amount, "window is too large"))
+    }
+}
+
+/// Rate field with a window, as the periodic logs read it.
+struct WindowedRate {
+    /// Expression that reads the field's value as `f64`.
+    count: proc_macro2::TokenStream,
+    /// Expression of the window's `Duration`.
+    window: proc_macro2::TokenStream,
+    /// Unit the rate is logged in.
+    unit: TimeUnit,
 }
 
 /// Generates a `log_<level>` method that logs the fields and a `log_<level>_every` method that repeats it while a closure runs, for each log level.
@@ -118,6 +146,8 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
     let mut log_keys = Vec::new();
     let mut log_values = Vec::new();
     let mut log_sigils = Vec::new();
+    let mut cumulative_rates = Vec::new();
+    let mut windows: Vec<WindowedRate> = Vec::new();
     for field in &fields.named {
         let name = field.ident.as_ref().expect("named field");
         let mut entry_seen = false;
@@ -154,6 +184,7 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                         let mut reference: Option<Ident> = None;
                         let mut function: Option<ExprClosure> = None;
                         let mut unit: Option<Ident> = None;
+                        let mut window: Option<LitInt> = None;
                         if meta.input.peek(syn::token::Paren) {
                             meta.parse_nested_meta(|argument| {
                                 if argument.path.is_ident("kind") {
@@ -176,23 +207,29 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                                     unit = Some(argument.value()?.parse()?);
                                     return Ok(());
                                 }
-                                Err(argument.error("extra arguments are kind, key, reference, value and unit"))
+                                if argument.path.is_ident("window") {
+                                    window = Some(argument.value()?.parse().map_err(|error| Error::new(error.span(), "window must be a whole number of units"))?);
+                                    return Ok(());
+                                }
+                                Err(argument.error("extra arguments are kind, key, reference, value, unit and window"))
                             })?;
                         }
                         let Some(kind) = kind else { return Err(meta.error("extra needs kind: extra(kind = elapsed | rate | transform, ...)")) };
                         let extra = match kind.to_string().as_str() {
-                            "elapsed" if reference.is_some() || function.is_some() => return Err(Error::new_spanned(&kind, "kind = elapsed takes unit and key")),
+                            "elapsed" if reference.is_some() || function.is_some() || window.is_some() => return Err(Error::new_spanned(&kind, "kind = elapsed takes unit and key")),
                             "elapsed" => {
                                 let Some(unit) = unit else { return Err(Error::new_spanned(&kind, "kind = elapsed needs unit = ms | s | min | h")) };
                                 Extra::Elapsed { unit: TimeUnit::parse(&unit)? }
                             }
-                            "rate" if function.is_some() => return Err(Error::new_spanned(&kind, "kind = rate takes reference, unit and key")),
+                            "rate" if function.is_some() => return Err(Error::new_spanned(&kind, "kind = rate takes reference, unit, window and key")),
                             "rate" => {
                                 let Some(reference) = reference else { return Err(Error::new_spanned(&kind, "kind = rate needs reference = <field>")) };
                                 let Some(unit) = unit else { return Err(Error::new_spanned(&kind, "kind = rate needs unit = ms | s | min | h")) };
-                                Extra::Rate { reference, unit: TimeUnit::parse(&unit)? }
+                                let unit = TimeUnit::parse(&unit)?;
+                                let window = window.map(|window| unit.parse_window(&window)).transpose()?;
+                                Extra::Rate { reference, unit, window }
                             }
-                            "transform" if reference.is_some() || unit.is_some() => return Err(Error::new_spanned(&kind, "kind = transform takes key and value")),
+                            "transform" if reference.is_some() || unit.is_some() || window.is_some() => return Err(Error::new_spanned(&kind, "kind = transform takes key and value")),
                             "transform" => {
                                 let Some(function) = function else { return Err(Error::new_spanned(&kind, "kind = transform needs value = |<name>| <expression>")) };
                                 Extra::Transform { function }
@@ -255,16 +292,26 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
         for (key, extra) in extras {
             let value = match extra {
                 Extra::Elapsed { unit } => unit.read(name),
-                Extra::Rate { reference, unit } => {
+                Extra::Rate { reference, unit, window } => {
                     let Some((read, value_type)) = &number else {
                         return Error::new_spanned(name, "kind = rate needs a numeric or atomic field").to_compile_error().into();
                     };
                     let count = if *value_type == "f64" { read.clone() } else { quote!(#read as f64) };
-                    let elapsed = unit.read_fraction(&reference);
-                    quote! {{
+                    let elapsed = unit.fraction(quote!(self.#reference.elapsed()));
+                    let cumulative = quote! {{
                         let elapsed = #elapsed;
                         if elapsed > 0.0 { (#count / elapsed * 10.0).round() / 10.0 } else { 0.0 }
-                    }}
+                    }};
+                    match window {
+                        None => cumulative,
+                        Some(window) => {
+                            let index = windows.len();
+                            let (seconds, nanoseconds) = (window.as_secs(), window.subsec_nanos());
+                            cumulative_rates.push(cumulative);
+                            windows.push(WindowedRate { count, window: quote!(::std::time::Duration::new(#seconds, #nanoseconds)), unit });
+                            quote!(rates[#index])
+                        }
+                    }
                 }
                 Extra::Transform { function } => {
                     let argument = match &number {
@@ -290,6 +337,13 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
         }
     }
 
+    // generate window history
+    let histories: Vec<Ident> = (0..windows.len()).map(|index| format_ident!("history_{index}")).collect();
+    let window_counts: Vec<&proc_macro2::TokenStream> = windows.iter().map(|windowed| &windowed.count).collect();
+    let window_durations: Vec<&proc_macro2::TokenStream> = windows.iter().map(|windowed| &windowed.window).collect();
+    let window_elapsed: Vec<proc_macro2::TokenStream> = windows.iter().map(|windowed| windowed.unit.fraction(quote!(now.duration_since(oldest_time)))).collect();
+    let rates_count = windows.len();
+
     // generate log methods
     let vis = &input.vis;
     let format = log_keys.iter().fold(String::from("{}"), |format, key| format + &format!(" {key}={{}}"));
@@ -300,9 +354,24 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                 fn drop(&mut self) {}
             }
 
+            #(
+                let mut #histories = ::std::collections::VecDeque::with_capacity(#window_durations.as_nanos().checked_div(interval.as_nanos()).map_or(2, |ticks| ticks as usize + 2));
+                #histories.push_back((::std::time::Instant::now(), #window_counts));
+            )*
             let (sender, receiver) = ::std::sync::mpsc::channel::<()>();
             scope.spawn(move || {
                 while let Err(::std::sync::mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
+                    let rates: [f64; #rates_count] = [#({
+                        let now = ::std::time::Instant::now();
+                        let count = #window_counts;
+                        #histories.push_back((now, count));
+                        while #histories.len() > 2 && now.duration_since(#histories[1].0) >= #window_durations {
+                            #histories.pop_front();
+                        }
+                        let (oldest_time, oldest_count) = #histories[0];
+                        let elapsed = #window_elapsed;
+                        if elapsed > 0.0 && count >= oldest_count { ((count - oldest_count) / elapsed * 10.0).round() / 10.0 } else { 0.0 }
+                    }),*];
                     #log;
                 }
             });
@@ -311,8 +380,10 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
     };
     let logs = LEVELS.map(|level| {
         let method = format_ident!("log_{level}");
+        let with_rates = format_ident!("log_{level}_with_rates");
         let every = format_ident!("log_{level}_every");
         let doc = format!("Logs every field at {level} level.");
+        let with_rates_doc = format!("Logs every field at {level} level, with the rates of the windowed fields given in field order.");
         let every_doc = format!("Logs every field at {level} level each interval on a thread of the scope, until the returned value is dropped.");
         let body = if cfg!(feature = "tracing") {
             let level = format_ident!("{level}");
@@ -320,10 +391,16 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
         } else {
             quote!(println!(#format, message #(, #log_values)*);)
         };
-        let every_body = every_body(quote!(self.#method(message)));
+        let every_body = every_body(quote!(self.#with_rates(message, rates)));
         quote! {
             #[doc = #doc]
             #vis fn #method(&self, message: &str) {
+                self.#with_rates(message, [#(#cumulative_rates),*]);
+            }
+
+            #[doc = #with_rates_doc]
+            #[allow(unused_variables)]
+            fn #with_rates(&self, message: &str, rates: [f64; #rates_count]) {
                 #body
             }
 
@@ -340,7 +417,7 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
 
     // generate log methods with level
     let leveled = cfg!(feature = "tracing").then(|| {
-        let every_body = every_body(quote!(self.log(level, message)));
+        let every_body = every_body(quote!(self.log_with_rates(level, message, rates)));
         quote! {
             /// Logs every field at the level.
             #vis fn log(&self, level: ::tracing::Level, message: &str) {
@@ -350,6 +427,17 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                     ::tracing::Level::INFO => self.log_info(message),
                     ::tracing::Level::WARN => self.log_warn(message),
                     _ => self.log_error(message),
+                }
+            }
+
+            /// Logs every field at the level, with the rates of the windowed fields given in field order.
+            fn log_with_rates(&self, level: ::tracing::Level, message: &str, rates: [f64; #rates_count]) {
+                match level {
+                    ::tracing::Level::TRACE => self.log_trace_with_rates(message, rates),
+                    ::tracing::Level::DEBUG => self.log_debug_with_rates(message, rates),
+                    ::tracing::Level::INFO => self.log_info_with_rates(message, rates),
+                    ::tracing::Level::WARN => self.log_warn_with_rates(message, rates),
+                    _ => self.log_error_with_rates(message, rates),
                 }
             }
 

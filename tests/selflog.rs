@@ -73,6 +73,86 @@ struct Unshared {
     cache: Cell<u32>,
 }
 
+#[derive(SelfLog)]
+struct Windowed {
+    #[selflog(entry(include = false))]
+    started: Instant,
+    #[selflog(extra(kind = rate, reference = started, unit = ms))]
+    total: AtomicU64,
+    #[selflog(extra(kind = rate, reference = started, unit = ms, window = 100))]
+    items: AtomicU64,
+}
+
+impl Windowed {
+    fn started_ago(elapsed: Duration) -> Windowed {
+        Windowed { started: Instant::now().checked_sub(elapsed).expect("elapsed after boot"), total: AtomicU64::new(0), items: AtomicU64::new(0) }
+    }
+}
+
+#[cfg(feature = "tracing")]
+static EVENTS: boxcar::Vec<RateEvent> = boxcar::Vec::new();
+
+#[cfg(feature = "tracing")]
+#[derive(Default)]
+struct RateEvent {
+    message: String,
+    items_per_ms: Option<f64>,
+}
+
+#[cfg(feature = "tracing")]
+impl tracing::field::Visit for RateEvent {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        if field.name() == "items_per_ms" {
+            self.items_per_ms = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+}
+
+#[cfg(feature = "tracing")]
+struct RateRecorder;
+
+#[cfg(feature = "tracing")]
+impl tracing::Subscriber for RateRecorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut rate = RateEvent::default();
+        event.record(&mut rate);
+        EVENTS.push(rate);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[cfg(feature = "tracing")]
+fn record_rates() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| tracing::subscriber::set_global_default(RateRecorder).expect("no other global subscriber"));
+}
+
+#[cfg(feature = "tracing")]
+fn find_rates(message: &str) -> Vec<f64> {
+    EVENTS.iter().filter(|(_, event)| event.message == message).filter_map(|(_, event)| event.items_per_ms).collect()
+}
+
 #[test]
 fn log_every_level() {
     let shared = Shared { label: String::from("images"), ..Shared::default() };
@@ -175,4 +255,52 @@ fn log_on_struct_that_is_not_sync() {
     unshared.log_info("Unshared");
 
     assert_eq!(unshared.count, 0);
+}
+
+#[test]
+fn log_windowed_rate_every_interval_and_once() {
+    let windowed = Windowed::started_ago(Duration::ZERO);
+
+    thread::scope(|scope| {
+        let _progress = windowed.log_info_every(scope, Duration::from_millis(20), "Windowed");
+        windowed.items.fetch_add(1000, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(150));
+    });
+    windowed.log_info("WindowedFinished");
+
+    assert_eq!(windowed.items.load(Ordering::Relaxed), 1000);
+}
+
+#[cfg(feature = "tracing")]
+#[test]
+fn windowed_rate_ages_out_old_samples() {
+    record_rates();
+    let windowed = Windowed::started_ago(Duration::ZERO);
+
+    thread::scope(|scope| {
+        let _progress = windowed.log_info_every(scope, Duration::from_millis(20), "AgingTick");
+        windowed.items.fetch_add(1000, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+    });
+
+    let rates = find_rates("AgingTick");
+    assert!(rates.iter().any(|&rate| rate > 0.0), "{rates:?}");
+    assert_eq!(rates.last(), Some(&0.0), "{rates:?}");
+}
+
+#[cfg(feature = "tracing")]
+#[test]
+fn one_shot_log_reports_cumulative_rate() {
+    record_rates();
+    let windowed = Windowed::started_ago(Duration::from_secs(1));
+    windowed.items.fetch_add(1000, Ordering::Relaxed);
+
+    windowed.log_info("CumulativeFinished");
+
+    assert_eq!(find_rates("CumulativeFinished"), [1.0]);
+}
+
+#[test]
+fn reject_invalid_window() {
+    trybuild::TestCases::new().compile_fail("tests/ui/window-*.rs");
 }

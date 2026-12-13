@@ -1,0 +1,5 @@
+error: kind = elapsed takes unit and key
+ --> tests/ui/window-on-elapsed.rs:9:52
+  |
+9 |     #[selflog(entry(include = false), extra(kind = elapsed, unit = s, window = 60))]
+  |                                                    ^^^^^^^
