@@ -16,10 +16,10 @@ use syn::LitInt;
 use syn::Type;
 use syn::parse_macro_input;
 
-/// Log levels, one `log_<level>` and one `log_<level>_every` method each.
+/// Log levels.
 const LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
-/// Numeric types and the atomic type that holds each one.
+/// Numeric types and their atomic types.
 const NUMERICS: [(&str, &str); 14] = [
     ("u8", "AtomicU8"),
     ("u16", "AtomicU16"),
@@ -37,30 +37,30 @@ const NUMERICS: [(&str, &str); 14] = [
     ("f64", "AtomicF64"),
 ];
 
-/// Entry that `extra` adds after a field, computed from that field.
+/// Kind of `extra` entry.
 enum Extra {
-    /// The field's `elapsed()` in whole units.
+    /// `elapsed()` of the field in whole units.
     Elapsed { unit: TimeUnit },
-    /// The field's value divided by another field's `elapsed()` in units, rounded to one decimal; with a window, the periodic logs use the growth over the last window instead.
+    /// Field value per unit of time.
     Rate { reference: Ident, unit: TimeUnit, window: Option<Duration> },
-    /// The result of a closure that receives the field's value.
+    /// Closure result.
     Transform { function: ExprClosure },
 }
 
-/// Unit of time that `kind = elapsed` and `kind = rate` use.
+/// Time unit.
 enum TimeUnit {
-    /// Milliseconds, written `ms`.
+    /// `ms`.
     Milliseconds,
-    /// Seconds, written `s`.
+    /// `s`.
     Seconds,
-    /// Minutes, written `min`.
+    /// `min`.
     Minutes,
-    /// Hours, written `h`.
+    /// `h`.
     Hours,
 }
 
 impl TimeUnit {
-    /// Parses the unit written in `unit = <unit>`.
+    /// Parses `unit = <unit>`.
     fn parse(unit: &Ident) -> syn::Result<Self> {
         match unit.to_string().as_str() {
             "ms" => Ok(Self::Milliseconds),
@@ -71,7 +71,7 @@ impl TimeUnit {
         }
     }
 
-    /// Returns the unit as written, used as the suffix of the default key.
+    /// Returns the unit name.
     fn suffix(&self) -> &'static str {
         match self {
             Self::Milliseconds => "ms",
@@ -81,7 +81,7 @@ impl TimeUnit {
         }
     }
 
-    /// Returns the expression that reads the field's `elapsed()` in whole units.
+    /// Returns the expression for `elapsed()` in whole units.
     fn read(&self, name: &Ident) -> proc_macro2::TokenStream {
         match self {
             Self::Milliseconds => quote!(self.#name.elapsed().as_millis()),
@@ -91,7 +91,7 @@ impl TimeUnit {
         }
     }
 
-    /// Returns the expression that converts a `Duration` expression to units, with the fraction.
+    /// Returns the expression that converts a `Duration` to units.
     fn fraction(&self, duration: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         match self {
             Self::Milliseconds => quote!((#duration).as_secs_f64() * 1000.0),
@@ -101,7 +101,7 @@ impl TimeUnit {
         }
     }
 
-    /// Parses the window written in `window = <amount>` as a duration of that many units.
+    /// Parses `window = <amount>` into a duration.
     fn parse_window(&self, amount: &LitInt) -> syn::Result<Duration> {
         let count: u64 = amount.base10_parse()?;
         if count == 0 {
@@ -117,17 +117,17 @@ impl TimeUnit {
     }
 }
 
-/// Rate field with a window, as the periodic logs read it.
+/// Rate with a window.
 struct WindowedRate {
-    /// Expression that reads the field's value as `f64`.
+    /// Expression for the field value as `f64`.
     count: proc_macro2::TokenStream,
-    /// Expression of the window's `Duration`.
+    /// Expression for the window duration.
     window: proc_macro2::TokenStream,
-    /// Unit the rate is logged in.
+    /// Rate unit.
     unit: TimeUnit,
 }
 
-/// Generates a `log_<level>` method that logs the fields and a `log_<level>_every` method that repeats it while a closure runs, for each log level.
+/// Generates `log_<level>` and `log_<level>_every` for each level.
 #[proc_macro_derive(SelfLog, attributes(selflog))]
 pub fn derive_selflog(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -382,9 +382,9 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
         let method = format_ident!("log_{level}");
         let with_rates = format_ident!("log_{level}_with_rates");
         let every = format_ident!("log_{level}_every");
-        let doc = format!("Logs every field at {level} level.");
-        let with_rates_doc = format!("Logs every field at {level} level, with the rates of the windowed fields given in field order.");
-        let every_doc = format!("Logs every field at {level} level each interval on a thread of the scope, until the returned value is dropped.");
+        let doc = format!("Logs the fields at {level} level.");
+        let with_rates_doc = format!("Logs the fields at {level} level, with the given window rates.");
+        let every_doc = format!("Logs the fields at {level} level at each interval until the guard is dropped.");
         let body = if cfg!(feature = "tracing") {
             let level = format_ident!("{level}");
             quote!(::tracing::#level!(#(#log_keys = #log_sigils #log_values,)* "{}", message);)
@@ -419,7 +419,7 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
     let leveled = cfg!(feature = "tracing").then(|| {
         let every_body = every_body(quote!(self.log_with_rates(level, message, rates)));
         quote! {
-            /// Logs every field at the level.
+            /// Logs the fields at the level.
             #vis fn log(&self, level: ::tracing::Level, message: &str) {
                 match level {
                     ::tracing::Level::TRACE => self.log_trace(message),
@@ -430,7 +430,7 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                 }
             }
 
-            /// Logs every field at the level, with the rates of the windowed fields given in field order.
+            /// Logs the fields at the level, with the given window rates.
             fn log_with_rates(&self, level: ::tracing::Level, message: &str, rates: [f64; #rates_count]) {
                 match level {
                     ::tracing::Level::TRACE => self.log_trace_with_rates(message, rates),
@@ -441,7 +441,7 @@ pub fn derive_selflog(input: TokenStream) -> TokenStream {
                 }
             }
 
-            /// Logs every field at the level each interval on a thread of the scope, until the returned value is dropped.
+            /// Logs the fields at the level at each interval until the guard is dropped.
             #[must_use = "logging stops when the returned value is dropped"]
             #vis fn log_every<'scope, 'env>(&'env self, level: ::tracing::Level, scope: &'scope ::std::thread::Scope<'scope, 'env>, interval: ::std::time::Duration, message: &'env str) -> impl Drop
             where
